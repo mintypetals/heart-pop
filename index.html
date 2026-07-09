@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Heart Pop!</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body { height: 100%; overflow: hidden; touch-action: manipulation; }
+  body {
+    font-family: 'Comic Sans MS', 'Chalkboard SE', sans-serif;
+    background: linear-gradient(180deg, #7dd3fc 0%, #38bdf8 40%, #0ea5e9 100%);
+  }
+  #game { display: block; width: 100vw; height: 100vh; cursor: pointer; }
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 20px; pointer-events: none; z-index: 5;
+  }
+  .hud-box {
+    background: rgba(255,255,255,0.85); border-radius: 20px;
+    padding: 8px 18px; font-size: 24px; font-weight: bold; color: #0369a1;
+    box-shadow: 0 4px 10px rgba(0,0,0,0.15);
+  }
+  #timer.low { color: #dc2626; animation: pulse 0.5s infinite alternate; }
+  @keyframes pulse { from { transform: scale(1); } to { transform: scale(1.12); } }
+  #overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; z-index: 10;
+    background: rgba(14,116,144,0.55); backdrop-filter: blur(4px);
+  }
+  #overlay.hidden { display: none; }
+  .panel {
+    background: white; border-radius: 30px; padding: 36px 48px;
+    text-align: center; box-shadow: 0 15px 40px rgba(0,0,0,0.3);
+    max-width: 90vw;
+  }
+  .panel h1 { font-size: 44px; color: #0284c7; margin-bottom: 8px; }
+  .panel p { font-size: 20px; color: #475569; margin-bottom: 6px; }
+  .big-score { font-size: 56px; color: #f59e0b; font-weight: bold; margin: 10px 0; }
+  .best { font-size: 18px; color: #10b981; font-weight: bold; }
+  button {
+    margin-top: 18px; font-family: inherit; font-size: 26px; font-weight: bold;
+    color: white; background: linear-gradient(180deg, #34d399, #059669);
+    border: none; border-radius: 40px; padding: 16px 44px; cursor: pointer;
+    box-shadow: 0 6px 0 #047857; transition: transform 0.1s;
+  }
+  button:active { transform: translateY(4px); box-shadow: 0 2px 0 #047857; }
+  .legend { display: flex; gap: 18px; justify-content: center; margin-top: 14px; flex-wrap: wrap; }
+  .legend div { font-size: 15px; color: #64748b; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <div class="hud-box" id="score">⭐ 0</div>
+  <div class="hud-box" id="timer">⏰ 60</div>
+</div>
+<div id="overlay">
+  <div class="panel" id="panel">
+    <h1>💗 Heart Pop! 💗</h1>
+    <p>Pop as many hearts as you can in 60 seconds!</p>
+    <div class="legend">
+      <div>💗 Heart = 10 pts</div>
+      <div>⭐ Star heart = 50 pts</div>
+      <div>🌈 Rainbow heart = pops everything nearby!</div>
+    </div>
+    <button id="startBtn">PLAY!</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const timerEl = document.getElementById('timer');
+const overlay = document.getElementById('overlay');
+const panel = document.getElementById('panel');
+
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// --- Sound (WebAudio, no files needed) ---
+let audioCtx = null;
+function sound(freq, dur = 0.12, type = 'sine', vol = 0.25) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) {}
+}
+
+// --- Game state ---
+const COLORS = ['#f472b6','#a78bfa','#60a5fa','#34d399','#fbbf24','#fb923c','#f87171','#2dd4bf'];
+let bubbles = [], particles = [], floaters = [];
+let score = 0, timeLeft = 60, playing = false, best = 0;
+let spawnTimer = 0, lastTime = 0, combo = 0, comboTimer = 0;
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+function spawnBubble() {
+  const r = rand(28, 55);
+  const roll = Math.random();
+  let type = 'normal';
+  if (roll < 0.06) type = 'rainbow';
+  else if (roll < 0.18) type = 'star';
+  bubbles.push({
+    x: rand(r, W - r),
+    y: H + r,
+    r, type,
+    color: COLORS[Math.floor(Math.random() * COLORS.length)],
+    vy: rand(40, 90) + (60 - timeLeft) * 0.8,
+    wobble: rand(0, Math.PI * 2),
+    wobbleSpeed: rand(1, 2.5),
+    wobbleAmt: rand(15, 35),
+    hue: 0
+  });
+}
+
+function popBubble(b, chain = false) {
+  let pts = b.type === 'star' ? 50 : b.type === 'rainbow' ? 30 : 10;
+  combo++;
+  comboTimer = 1.5;
+  const mult = Math.min(1 + Math.floor(combo / 5) * 0.5, 3);
+  pts = Math.round(pts * mult);
+  score += pts;
+  scoreEl.textContent = '⭐ ' + score;
+
+  // particles
+  const col = b.type === 'star' ? '#fbbf24' : b.type === 'rainbow' ? null : b.color;
+  for (let i = 0; i < 14; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(60, 260);
+    particles.push({
+      x: b.x, y: b.y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      r: rand(3, 8), life: 0.6,
+      color: col || COLORS[Math.floor(Math.random() * COLORS.length)]
+    });
+  }
+  floaters.push({ x: b.x, y: b.y, text: '+' + pts, life: 1, color: b.type === 'star' ? '#f59e0b' : '#fff' });
+
+  // sound: rising pitch with combo
+  const base = b.type === 'star' ? 700 : b.type === 'rainbow' ? 500 : 400;
+  sound(base + Math.min(combo, 12) * 40, 0.12, b.type === 'normal' ? 'sine' : 'triangle');
+
+  if (b.type === 'rainbow' && !chain) {
+    sound(300, 0.4, 'sawtooth', 0.15);
+    const nearby = bubbles.filter(o => o !== b && Math.hypot(o.x - b.x, o.y - b.y) < 220);
+    nearby.forEach(o => { o.dead = true; popBubble(o, true); });
+  }
+  b.dead = true;
+}
+
+function handleTap(x, y) {
+  if (!playing) return;
+  // find topmost bubble hit (generous hitbox for kids)
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    const b = bubbles[i];
+    if (!b.dead && Math.hypot(x - b.x, y - b.y) < b.r + 14) {
+      popBubble(b);
+      return;
+    }
+  }
+  combo = 0; // missed
+}
+
+canvas.addEventListener('pointerdown', e => handleTap(e.clientX, e.clientY));
+
+function heartPath(x, y, s) {
+  ctx.beginPath();
+  ctx.moveTo(x, y + s * 0.75);
+  ctx.bezierCurveTo(x - s * 1.15, y - s * 0.05, x - s * 0.65, y - s * 0.95, x, y - s * 0.35);
+  ctx.bezierCurveTo(x + s * 0.65, y - s * 0.95, x + s * 1.15, y - s * 0.05, x, y + s * 0.75);
+  ctx.closePath();
+}
+
+function drawBubble(b, t) {
+  const x = b.x + Math.sin(b.wobble) * b.wobbleAmt * 0.3;
+  ctx.save();
+  if (b.type === 'rainbow') {
+    b.hue = (b.hue + 3) % 360;
+    const g = ctx.createRadialGradient(x - b.r*0.3, b.y - b.r*0.3, b.r*0.1, x, b.y, b.r);
+    g.addColorStop(0, 'rgba(255,255,255,0.9)');
+    g.addColorStop(1, `hsla(${b.hue}, 90%, 60%, 0.85)`);
+    ctx.fillStyle = g;
+  } else {
+    const g = ctx.createRadialGradient(x - b.r*0.3, b.y - b.r*0.3, b.r*0.1, x, b.y, b.r);
+    g.addColorStop(0, 'rgba(255,255,255,0.9)');
+    g.addColorStop(1, b.color + 'cc');
+    ctx.fillStyle = g;
+  }
+  heartPath(x, b.y, b.r);
+  ctx.fill();
+  // shine on the left lobe
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.beginPath();
+  ctx.ellipse(x - b.r*0.4, b.y - b.r*0.4, b.r*0.16, b.r*0.09, -0.6, 0, Math.PI*2);
+  ctx.fill();
+  if (b.type === 'star') {
+    ctx.font = `${b.r * 0.8}px sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('⭐', x, b.y);
+  }
+  ctx.restore();
+  b.drawX = x;
+}
+
+function loop(t) {
+  const dt = Math.min((t - lastTime) / 1000, 0.05);
+  lastTime = t;
+  ctx.clearRect(0, 0, W, H);
+
+  if (playing) {
+    spawnTimer -= dt;
+    const spawnRate = Math.max(0.25, 0.7 - (60 - timeLeft) * 0.007);
+    if (spawnTimer <= 0) { spawnBubble(); spawnTimer = spawnRate; }
+    comboTimer -= dt;
+    if (comboTimer <= 0) combo = 0;
+  }
+
+  bubbles.forEach(b => {
+    b.y -= b.vy * dt;
+    b.wobble += b.wobbleSpeed * dt;
+    b.x += Math.cos(b.wobble) * 20 * dt;
+    if (b.y < -b.r) b.dead = true;
+    drawBubble(b, t);
+  });
+  bubbles = bubbles.filter(b => !b.dead);
+
+  particles.forEach(p => {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vy += 300 * dt; p.life -= dt;
+    ctx.globalAlpha = Math.max(p.life / 0.6, 0);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+  });
+  particles = particles.filter(p => p.life > 0);
+
+  floaters.forEach(f => {
+    f.y -= 60 * dt; f.life -= dt;
+    ctx.globalAlpha = Math.max(f.life, 0);
+    ctx.font = 'bold 28px Comic Sans MS, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = f.color;
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 3;
+    ctx.strokeText(f.text, f.x, f.y);
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.globalAlpha = 1;
+  });
+  floaters = floaters.filter(f => f.life > 0);
+
+  // combo indicator
+  if (playing && combo >= 5) {
+    ctx.font = 'bold 30px Comic Sans MS, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 4;
+    const txt = '🔥 Combo x' + Math.min(1 + Math.floor(combo / 5) * 0.5, 3);
+    ctx.strokeText(txt, W / 2, 90);
+    ctx.fillText(txt, W / 2, 90);
+  }
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+let countdownInterval = null;
+function startGame() {
+  score = 0; timeLeft = 60; combo = 0;
+  bubbles = []; particles = []; floaters = [];
+  scoreEl.textContent = '⭐ 0';
+  timerEl.textContent = '⏰ 60';
+  timerEl.classList.remove('low');
+  overlay.classList.add('hidden');
+  playing = true;
+  sound(523, 0.1); setTimeout(() => sound(659, 0.1), 120); setTimeout(() => sound(784, 0.15), 240);
+
+  countdownInterval = setInterval(() => {
+    timeLeft--;
+    timerEl.textContent = '⏰ ' + timeLeft;
+    if (timeLeft <= 10) { timerEl.classList.add('low'); sound(880, 0.05, 'square', 0.1); }
+    if (timeLeft <= 0) endGame();
+  }, 1000);
+}
+
+function endGame() {
+  clearInterval(countdownInterval);
+  playing = false;
+  const isBest = score > best;
+  if (isBest) best = score;
+  sound(392, 0.2); setTimeout(() => sound(523, 0.3), 200);
+  panel.innerHTML = `
+    <h1>${isBest ? '🏆 New Best!' : '🎉 Time\'s Up!'}</h1>
+    <div class="big-score">${score}</div>
+    <p class="best">Best score: ${best}</p>
+    <button id="startBtn">PLAY AGAIN!</button>
+  `;
+  overlay.classList.remove('hidden');
+  document.getElementById('startBtn').addEventListener('click', startGame);
+}
+
+document.getElementById('startBtn').addEventListener('click', startGame);
+</script>
+</body>
+</html>
